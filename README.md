@@ -239,6 +239,10 @@ This work relies on the following resources:
  - [DarkModeUI](https://www.nuget.org/packages/DarkModeUI)
  - [Jot](https://github.com/anakic/Jot)
  - [Selenium.WebDriver](https://github.com/SeleniumHQ/selenium/)
+ - [ChromeDriver](https://developer.chrome.com/docs/chromedriver/) — browser automation driver from the Chromium project.
+ - [Roslyn (Microsoft.CodeAnalysis.VisualBasic)](https://github.com/dotnet/roslyn) — runtime compilation of VB.NET plugins.
+ - [Rajeev on Stack Overflow](https://stackoverflow.com/a/6717038) — original borderless TabControl code, licensed under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/); [DrewNaylor](https://gist.github.com/DrewNaylor/627af786aa2b6b1864533c622567abde) — a related VB.NET variant. This project includes its own adapted variant in `TabControlNoBorder.vb`.
+ - [Conrad Akunga](https://www.conradakunga.com/blog/disable-ssl-certificate-validation-in-net/) — technical reference for HTTP certificate validation.
 
 ## ⚠️ Disclaimer
 
