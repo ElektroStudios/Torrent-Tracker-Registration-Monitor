@@ -1,0 +1,219 @@
+# Build and test the Windows application and prepare its Inno Setup distribution.
+# Releases are never published automatically; draft mode requires manual publication.
+name: Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      # build-only generates both packages without creating a tag or release.
+      # draft creates a draft release for manual review and publication.
+      mode:
+        description: Publication mode
+        type: choice
+        required: true
+        default: build-only
+        options:
+          - build-only
+          - draft
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          submodules: recursive
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore and build solution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $solution = 'Source/TTRM.sln'
+
+          # Follow the existing AppVeyor restore and build procedure.
+          & dotnet nuget locals all --clear
+          if ($LASTEXITCODE -ne 0) {
+              throw "NuGet cache cleanup failed: $LASTEXITCODE"
+          }
+
+          & nuget.exe restore $solution
+          if ($LASTEXITCODE -ne 0) {
+              throw "NuGet restore failed: $LASTEXITCODE"
+          }
+
+          # Preserve project settings and execute the existing MSBuild targets.
+          & dotnet build $solution -c Release --no-restore -p:GenerateResourceUsePreserializedResources=true
+          if ($LASTEXITCODE -ne 0) {
+              throw "Build failed: $LASTEXITCODE"
+          }
+
+      - name: Run .NET 8 Windows unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $solution = 'Source/TTRM.sln'
+          $results = Join-Path $env:RUNNER_TEMP 'test-results'
+
+          # Run the existing unfiltered MSTest suite without rebuilding.
+          # Use the existing synthetic fixtures; do not launch live trackers or browsers.
+          & dotnet test $solution -c Release --no-build --results-directory $results --logger 'trx;LogFileName=results.trx'
+          if ($LASTEXITCODE -ne 0) {
+              throw "Unit tests failed: $LASTEXITCODE"
+          }
+
+          [xml]$report = Get-Content -LiteralPath (Join-Path $results 'results.trx') -Raw
+          $counters = $report.SelectSingleNode("//*[local-name()='ResultSummary']/*[local-name()='Counters']")
+          if ($null -eq $counters) {
+              throw 'Missing test result counters.'
+          }
+          if ([int]$counters.GetAttribute('executed') -le 0 -or [int]$counters.GetAttribute('failed') -ne 0) {
+              throw 'No tests executed or test failures detected.'
+          }
+          Write-Host "Tests: $($counters.GetAttribute('passed')) passed, $($counters.GetAttribute('total')) total, $($counters.GetAttribute('notExecuted')) not executed."
+
+      - name: Stage application, plugin catalog and Windows runtime resources
+        shell: python
+        run: |
+          import os
+          import shutil
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from urllib.parse import unquote
+
+          workspace = Path(os.environ['GITHUB_WORKSPACE'])
+          project = workspace / 'Source/TTRM'
+          source = project / 'bin/Release/net8.0-windows'
+          target = Path(os.environ['RUNNER_TEMP']) / 'application'
+
+          required = (
+              'TTRM.exe',
+              'TTRM.dll',
+              'TTRM.deps.json',
+              'TTRM.runtimeconfig.json',
+              'Dark Mode UI.dll',
+              'Jot.dll',
+              'Microsoft.CodeAnalysis.dll',
+              'Microsoft.CodeAnalysis.VisualBasic.dll',
+              'Newtonsoft.Json.dll',
+              'Selenium.WebDriver.dll',
+              'System.CodeDom.dll',
+              'System.Collections.Immutable.dll',
+              'System.Management.dll',
+              'System.Reflection.Metadata.dll',
+              'es/TTRM.resources.dll',
+              'es/Microsoft.CodeAnalysis.resources.dll',
+              'es/Microsoft.CodeAnalysis.VisualBasic.resources.dll',
+              'runtimes/win/lib/net8.0/System.Management.dll',
+              'runtimes/win/native/selenium-manager.exe',
+          )
+          for name in required:
+              if not (source / name).is_file():
+                  raise FileNotFoundError(f'Required distribution file missing: {name}')
+
+          # Use the freshly built framework-dependent output, preserving the
+          # runtime layout used by dynamic plugin compilation and Selenium.
+          shutil.copytree(source, target)
+
+          # Apply the exclusions in Source/.Clean bin folders.cmd to staging only.
+          # Keep English (neutral) and Spanish resources. Do not execute the
+          # interactive cleanup script or alter the original build directory.
+          excluded = (
+              'cs', 'de', 'fr', 'it', 'ja', 'ko', 'pl', 'pt-BR', 'ru', 'tr',
+              'zh-Hans', 'zh-Hant', 'cache',
+          )
+          for name in excluded:
+              directory = target / name
+              if directory.exists():
+                  if not directory.is_dir():
+                      raise ValueError(f'Expected directory: {directory}')
+                  shutil.rmtree(directory)
+                  print(f'Excluded directory: {name}')
+
+          # Newer Selenium versions may use architecture-suffixed Linux names.
+          # Preserve the Windows-specific managed and native runtime assets.
+          for directory in sorted((target / 'runtimes').iterdir()):
+              if directory.name.casefold().split('-')[0] in ('linux', 'osx'):
+                  if not directory.is_dir():
+                      raise ValueError(f'Expected runtime directory: {directory}')
+                  shutil.rmtree(directory)
+                  print(f'Excluded non-Windows runtime: {directory.name}')
+
+          # Verify every distribution resource explicitly registered in the
+          # project. MSBuild escapes parentheses in some localized filenames.
+          # Do not freeze the number of plugins or revive obsolete definitions.
+          roots = {'docs', 'plugins', 'plugins (dead)', 'plugins (disabled)'}
+          expected = set()
+          for item in ET.parse(project / 'TTRM.vbproj').getroot().iter():
+              if item.tag not in ('None', 'Compile', 'Content'):
+                  continue
+              if item.findtext('CopyToOutputDirectory') != 'Always':
+                  continue
+              include = item.get('Update') or item.get('Include')
+              if not include:
+                  raise ValueError('Missing project resource path.')
+              relative = Path(unquote(include).replace(chr(92), '/'))
+              if relative.parts[0] not in roots:
+                  continue
+              if relative.is_absolute() or '..' in relative.parts:
+                  raise ValueError(f'Unsafe resource path: {relative}')
+              expected.add(relative.as_posix())
+              if not (target / relative).is_file():
+                  raise FileNotFoundError(f'Missing distribution resource: {relative}')
+              if (target / relative).read_bytes() != (project / relative).read_bytes():
+                  raise ValueError(f'Distribution resource differs from source: {relative}')
+
+          for name in sorted(roots):
+              directory = target / name
+              if not directory.is_dir():
+                  raise FileNotFoundError(f'Missing resource directory: {name}')
+              for file in directory.rglob('*'):
+                  if file.is_file() and file.relative_to(target).as_posix() not in expected:
+                      raise ValueError(f'Unexpected unregistered distribution resource: {file}')
+
+          if not any((target / 'plugins').rglob('*.json')):
+              raise ValueError('The active plugin catalog is empty.')
+
+          print(f'Verified {len(expected)} registered resources; preserved the Windows runtime layout.')
+
+      - name: Upload application binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: application
+          path: ${{ runner.temp }}/application/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+
+  release:
+    needs: build
+    permissions:
+      contents: write
+    uses: ElektroStudios/Reusable-Workflows/.github/workflows/inno-setup-release.yml@main
+    with:
+      installer-archive: '# Inno Setup Source-Code.zip'
+      changelog-path: 'Docs/CHANGELOG.md'
+      executable: 'TTRM.dll'
+
+      # Replace the legacy application payload, leaving the original ZIP unchanged.
+      replace-app-payload: true
+
+      # Exclude PDB symbols and assembly XML documentation from both packages.
+      # Preserve runtime dependencies and configuration files.
+      remove-dotnet-development-files: true
+
+      asset-prefix: 'TTRM'
+      installer-name-format: '{prefix} v{version} SETUP.exe'
+      archive-name-format: '{prefix} v{version} PORTABLE.zip'
+      artifact-name: application
+      mode: ${{ inputs.mode }}
