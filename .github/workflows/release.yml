@@ -30,10 +30,46 @@ jobs:
           ref: ${{ github.sha }}
           submodules: recursive
 
-      - name: Set up .NET
-        uses: actions/setup-dotnet@v5
+      - name: Resolve .NET SDK requirements from projects
+        id: frameworks
+        shell: pwsh
+        env:
+          DOTNET_NOLOGO: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $projects = @(
+              'Source/TTRM/TTRM.vbproj',
+              'Source/TTRM.Tests/TTRM.Tests.vbproj'
+          )
+          $versions = @()
+          foreach ($project in $projects) {
+              $properties = (& dotnet msbuild $project -nologo -p:Configuration=Release -getProperty:TargetFramework,TargetFrameworks | Out-String)
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Cannot evaluate project frameworks: $project"
+              }
+              $values = ($properties | ConvertFrom-Json).Properties
+              $frameworks = @($values.TargetFramework, ($values.TargetFrameworks -split ';')) | ForEach-Object { $_ } | Where-Object { $_ }
+              if (-not $frameworks) {
+                  throw "No target framework found in $project"
+              }
+              foreach ($framework in $frameworks) {
+                  # Install matching modern .NET SDKs side by side for their runtimes.
+                  # Classic .NET Framework is supplied by the Visual Studio runner.
+                  if ($framework -match '^net(\d+)\.(\d+)(?:-|$)') {
+                      $versions += "$($Matches[1]).$($Matches[2]).x"
+                  }
+              }
+          }
+          $versions = @($versions | Sort-Object -Unique)
+          'versions<<SDK_VERSIONS' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $versions | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          'SDK_VERSIONS' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Install project runtime SDKs
+        if: steps.frameworks.outputs.versions != ''
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: ${{ steps.frameworks.outputs.versions }}
 
       - name: Restore and build solution
         shell: pwsh
@@ -58,7 +94,7 @@ jobs:
               throw "Build failed: $LASTEXITCODE"
           }
 
-      - name: Run .NET 8 Windows unit tests
+      - name: Run Windows unit tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -82,6 +118,17 @@ jobs:
           }
           Write-Host "Tests: $($counters.GetAttribute('passed')) passed, $($counters.GetAttribute('total')) total, $($counters.GetAttribute('notExecuted')) not executed."
 
+      - name: Resolve application output directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $project = 'Source/TTRM/TTRM.vbproj'
+          $source = (& dotnet msbuild $project -nologo -p:Configuration=Release -p:GenerateResourceUsePreserializedResources=true -getProperty:TargetDir | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $source -PathType Container)) {
+              throw "Cannot resolve built application directory: $source"
+          }
+          "APPLICATION_OUTPUT_DIRECTORY=$source" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Stage application, plugin catalog and Windows runtime resources
         shell: python
         run: |
@@ -93,7 +140,7 @@ jobs:
 
           workspace = Path(os.environ['GITHUB_WORKSPACE'])
           project = workspace / 'Source/TTRM'
-          source = project / 'bin/Release/net8.0-windows'
+          source = Path(os.environ['APPLICATION_OUTPUT_DIRECTORY'])
           target = Path(os.environ['RUNNER_TEMP']) / 'application'
 
           required = (
@@ -114,12 +161,16 @@ jobs:
               'es/TTRM.resources.dll',
               'es/Microsoft.CodeAnalysis.resources.dll',
               'es/Microsoft.CodeAnalysis.VisualBasic.resources.dll',
-              'runtimes/win/lib/net8.0/System.Management.dll',
               'runtimes/win/native/selenium-manager.exe',
           )
           for name in required:
               if not (source / name).is_file():
                   raise FileNotFoundError(f'Required distribution file missing: {name}')
+
+          # The Windows runtime assembly can reside in a different TFM folder
+          # when System.Management is updated. Preserve the NuGet-selected layout.
+          if not any(path.is_file() for path in (source / 'runtimes/win/lib').rglob('System.Management.dll')):
+              raise FileNotFoundError('Missing Windows-specific System.Management runtime assembly.')
 
           # Use the freshly built framework-dependent output, preserving the
           # runtime layout used by dynamic plugin compilation and Selenium.
